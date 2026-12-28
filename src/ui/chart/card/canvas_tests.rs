@@ -937,7 +937,7 @@ fn hover_crosshair_snaps_to_candles_when_drawing_with_magnet_or_command() {
     let (_, pointer) = harness.draw();
     assert_eq!(pointer.hover_level, Some(HoverLevel::Price(raw_price)));
 
-    // Armed Rectangle + Ctrl held (Magnet Off -> Weak): crosshair snaps to the bar's high before clicking.
+    // Armed Rectangle + Ctrl held (Magnet Off -> Strong): crosshair snaps to the bar's high before clicking.
     harness.tool = crate::model::Tool::Rectangle;
     let (_, pointer) = harness.draw();
     assert_eq!(pointer.hover_level, Some(HoverLevel::Price(bar_high)));

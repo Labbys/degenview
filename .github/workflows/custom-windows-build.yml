@@ -1,0 +1,48 @@
+name: Custom Windows Build
+
+on:
+  push:
+    branches:
+      - "custom/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.100.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows-x64:
+    name: Build DegenView Windows x64 (unsigned)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Build Windows executable
+        run: cargo build --release --locked
+
+      - name: Compute SHA-256
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Path target/release/degenview.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  degenview.exe" | Set-Content -Path target/release/degenview.exe.sha256
+          Write-Host "degenview.exe SHA-256: $hash"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: degenview-windows-x64-custom
+          path: |
+            target/release/degenview.exe
+            target/release/degenview.exe.sha256
+          if-no-files-found: error
+          retention-days: 30
