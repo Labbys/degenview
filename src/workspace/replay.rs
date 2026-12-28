@@ -3,9 +3,10 @@
 use super::ChartWorkspace;
 use super::chart::Chart;
 use crate::i18n::tr;
+use crate::model::chart::replay::ReplaySession;
 use crate::model::{
-    ClockCommand, ReplayCommand, ReplayEngine, ReplayError, ReplayInterval, ReplayStart,
-    ReplayStatus, ReplayView,
+    ClockCommand, ReplayCommand, ReplayEngine, ReplayError, ReplayInterval, ReplaySpeed,
+    ReplayStart, ReplayStatus, ReplayView,
 };
 use crate::ui::ReplayGap;
 use crate::ui::replay::bar::{self, ReplayBarAction, ReplayBarInput};
@@ -13,7 +14,41 @@ use crate::ui::replay::date_sheet::{self, ReplayDateSheetState};
 use degenview_market_core::Timeframe;
 use degenview_market_core::market::bucket::Grid;
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
+
+/// A tab's open Bar Replay session saved with the local session so restarting the app returns to
+/// the same bar (always paused). Device-local: the `tab` table never syncs.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct PersistedReplay {
+    /// The chart id the replay stepped through, if it still exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chart_id: Option<u64>,
+    pub symbol: String,
+    pub start_ms: i64,
+    pub current_ms: i64,
+    pub interval: ReplayInterval,
+    pub speed: ReplaySpeed,
+    /// True when the replay had reached the last bar; otherwise restored paused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub completed: bool,
+    /// When the bar the replay stood on ended, kept for aligning across timeframes or missing charts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<i64>,
+    /// The timeframe the replay was stepping through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeframe: Option<Timeframe>,
+}
+
+impl PersistedReplay {
+    /// A replay row this build cannot read costs the replay state, not the tab.
+    pub(super) fn lenient<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Self>, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(serde_json::from_value(value).ok())
+    }
+}
 
 /// The bars a replay steps through: whose they are and how they are cut.
 #[derive(Clone, Copy, Debug)]
@@ -42,6 +77,10 @@ pub(super) struct ReplayState {
     /// The timeframe changed under a replay: its bars are being reloaded, and the replay moves
     /// onto them once they are in.
     rebase: bool,
+    /// True while a restored replay waits for the chart's first candle batch to arrive.
+    restore_pending: bool,
+    /// Saved end timestamp for aligning a restored replay before its source chart is ready.
+    restore_end_ms: Option<i64>,
     /// The chart whose bars the replay steps through.
     source: Option<ReplaySource>,
     date_sheet: ReplayDateSheetState,
@@ -53,6 +92,8 @@ impl Default for ReplayState {
             engine: ReplayEngine::default(),
             last_step: Instant::now(),
             rebase: false,
+            restore_pending: false,
+            restore_end_ms: None,
             source: None,
             date_sheet: ReplayDateSheetState::default(),
         }
@@ -104,7 +145,74 @@ impl ReplayState {
         source: Option<ReplaySource>,
     ) {
         self.source = source;
+        self.rebase = false;
+        self.restore_pending = false;
+        self.restore_end_ms = None;
         self.engine.start(ms, symbol, timeline);
+    }
+
+    /// Stops the replay and clears any pending rebase or restore state.
+    pub(super) fn stop(&mut self) {
+        self.engine.stop();
+        self.rebase = false;
+        self.restore_pending = false;
+        self.restore_end_ms = None;
+        self.source = None;
+    }
+
+    /// Serializes an active replay session so restarting restores it paused on the same bar.
+    pub(super) fn persisted(&self) -> Option<PersistedReplay> {
+        if !self.is_active() {
+            return None;
+        }
+        let session = self.engine.session.as_ref()?;
+        Some(PersistedReplay {
+            chart_id: self.source.and_then(|source| source.chart_id),
+            symbol: session.symbol.clone(),
+            start_ms: session.start_ms,
+            current_ms: session.current_ms,
+            interval: session.interval,
+            speed: session.speed,
+            completed: self.engine.status == ReplayStatus::Completed,
+            end_ms: self.end_ms().or(self.restore_end_ms),
+            timeframe: self.source.map(|source| source.timeframe),
+        })
+    }
+
+    /// Restores a saved replay session as paused (or completed) and waits for bars to load before
+    /// rebasing onto the timeline.
+    pub(super) fn restore(&mut self, saved: PersistedReplay, charts: &[Chart], shared: Timeframe) {
+        if !charts.iter().any(Chart::is_market) {
+            return;
+        }
+        let source_chart = saved
+            .chart_id
+            .and_then(|id| charts.iter().find(|chart| chart.id == id && chart.is_market()));
+        self.source = source_chart.map(|chart| ReplaySource {
+            chart_id: Some(chart.id),
+            timeframe: saved.timeframe.unwrap_or_else(|| chart.timeframe_in(shared)),
+            grid: chart.grid(),
+        });
+        let status = if saved.completed {
+            ReplayStatus::Completed
+        } else {
+            ReplayStatus::Paused
+        };
+        self.engine.status = status;
+        self.engine.timeline.clear();
+        self.engine.session = Some(ReplaySession {
+            status,
+            symbol: saved.symbol,
+            start_ms: saved.start_ms,
+            current_ms: saved.current_ms,
+            bar_index: 0,
+            interval: saved.interval,
+            speed: saved.speed,
+        });
+        self.rebase = true;
+        self.restore_pending = true;
+        self.restore_end_ms = saved.end_ms;
+        self.last_step = Instant::now();
     }
 
     /// The moment the replay has reached: when the bar it is on is over, on the market whose
@@ -113,6 +221,7 @@ impl ReplayState {
         let ms = self.cut_ms()?;
         self.source
             .map(|source| source.grid.session_end_ms(source.timeframe, ms))
+            .or(self.restore_end_ms)
     }
 
     /// The newest open time `chart` may show. On the chart the replay steps through that is
@@ -219,6 +328,14 @@ impl ChartWorkspace {
         self.replay.start(ms, symbol, timeline, source);
     }
 
+    pub(super) fn restore_replay(&mut self, saved: PersistedReplay) {
+        self.replay
+            .restore(saved, &self.charts, self.shared_timeframe);
+        for index in 0..self.charts.len() {
+            self.apply_replay_cut(index);
+        }
+    }
+
     pub fn replay_view(&self) -> ReplayView {
         self.replay.engine.view(self.replay.rebase)
     }
@@ -278,7 +395,9 @@ impl ChartWorkspace {
         if !self.replay.engine.apply(clock) {
             return Err(ReplayError::NotRunning);
         }
-        if clock == ClockCommand::Play {
+        if clock == ClockCommand::Stop {
+            self.replay.stop();
+        } else if clock == ClockCommand::Play {
             self.replay.last_step = Instant::now();
         }
         Ok(self.replay_view())
@@ -294,7 +413,7 @@ impl ChartWorkspace {
 
     pub(super) fn toggle_replay(&mut self) {
         if self.replay.engine.is_bar_visible() {
-            self.replay.engine.stop();
+            self.replay.stop();
         } else {
             self.replay.engine.open();
         }
@@ -315,23 +434,31 @@ impl ChartWorkspace {
             .or_else(|| self.charts.iter().find(|chart| chart.is_market()));
         let Some(chart) = chart else {
             self.replay.rebase = false;
+            self.replay.restore_pending = false;
+            self.replay.restore_end_ms = None;
             return;
         };
-        if chart.loading {
+        if chart.loading || (self.replay.restore_pending && chart.candles.is_empty()) {
             return;
         }
         let chart_id = chart.id;
         let timeframe = chart.timeframe_in(self.shared_timeframe);
-        // When the bar the replay is on is over, as it was cut.
-        let over = self
-            .replay
-            .engine
-            .session
-            .as_ref()
-            .map(|session| session.current_ms)
-            .zip(source)
-            .map(|(ms, source)| source.grid.session_end_ms(source.timeframe, ms));
-        let target = over.map(|over| newest_over_by(over, timeframe, chart.grid()));
+        let grid = chart.grid();
+        let current_ms = self.replay.engine.session.as_ref().map(|s| s.current_ms);
+        // On a restored replay whose source chart, timeframe and grid match, keep the exact bar
+        // open time; otherwise align via the moment the bar ended.
+        let target = if self.replay.restore_pending
+            && source.is_some_and(|s| {
+                s.chart_id == Some(chart_id) && s.timeframe == timeframe && s.grid == grid
+            }) {
+            current_ms
+        } else {
+            let over = current_ms
+                .zip(source)
+                .map(|(ms, source)| source.grid.session_end_ms(source.timeframe, ms))
+                .or(self.replay.restore_end_ms);
+            over.map(|over| newest_over_by(over, timeframe, grid))
+        };
         // A reload brings the newest candles only: wait for the older ones to reach the moment,
         // or the replay would be carried forward to where they begin.
         if chart.replay_gap(timeframe, target) == Some(ReplayGap::Loading) {
@@ -340,9 +467,11 @@ impl ChartWorkspace {
         let symbol = chart.symbol.clone();
         let timeline: Vec<i64> = chart.candles.iter().map(|kline| kline.open_time).collect();
         self.replay.rebase = false;
+        self.replay.restore_pending = false;
+        self.replay.restore_end_ms = None;
         self.replay.source = self.replay_source(Some(chart_id));
         if timeline.is_empty() {
-            self.replay.engine.stop();
+            self.replay.stop();
             self.say(
                 tr!(
                     "Replay stopped: no {timeframe} history to replay.",
@@ -375,6 +504,8 @@ impl ChartWorkspace {
         if self.replay.rebase {
             if self.replay.engine.session.is_none() {
                 self.replay.rebase = false;
+                self.replay.restore_pending = false;
+                self.replay.restore_end_ms = None;
             } else {
                 self.finish_replay_rebase();
             }
@@ -461,7 +592,7 @@ impl ChartWorkspace {
             match action {
                 ReplayBarAction::SelectOnChart => self.replay.engine.begin_selecting(),
                 ReplayBarAction::CancelSelection => self.replay.engine.cancel_selection(),
-                ReplayBarAction::ReturnToLive => self.replay.engine.stop(),
+                ReplayBarAction::ReturnToLive => self.replay.stop(),
                 ReplayBarAction::ChangeStart => self.replay.engine.begin_selecting(),
                 ReplayBarAction::Restart => self.replay.engine.restart(),
                 ReplayBarAction::StepBack => {
@@ -495,7 +626,6 @@ impl ChartWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::ReplaySpeed;
     use crate::workspace::test_support::{candle, empty_workspace};
     use degenview_market_core::{DataSource, InstrumentId};
 
@@ -650,5 +780,95 @@ mod tests {
             })
             .unwrap();
         assert_eq!(workspace.focused, Some(second));
+    }
+
+    #[test]
+    fn a_replay_session_survives_restart_paused_and_waits_for_candles() {
+        let ctx = egui::Context::default();
+        let step = 3_600_000_i64;
+        let (mut workspace, chart_id) = rig();
+        workspace
+            .charts
+            .iter_mut()
+            .find(|chart| chart.id == chart_id)
+            .unwrap()
+            .candles = (10..20)
+            .map(|n| candle(n * step, 100.0 + n as f64))
+            .collect();
+        workspace
+            .replay_command(ReplayCommand::Start {
+                chart_id: Some(chart_id),
+                at: ReplayStart::At(12 * step),
+            })
+            .unwrap();
+        workspace
+            .replay_command(ReplayCommand::StepForward(2))
+            .unwrap();
+        workspace
+            .replay_command(ReplayCommand::SetSpeed(ReplaySpeed::Ten))
+            .unwrap();
+        workspace.replay_command(ReplayCommand::Play).unwrap();
+
+        let saved = workspace.persisted();
+        let replay = saved.replay.as_ref().expect("replay persisted");
+        assert_eq!(replay.chart_id, Some(chart_id));
+        assert_eq!(replay.start_ms, 12 * step);
+        assert_eq!(replay.current_ms, 14 * step);
+        assert_eq!(replay.speed, ReplaySpeed::Ten);
+        assert!(!replay.completed);
+
+        let encoded = serde_json::to_string(&saved).expect("encode");
+        let decoded: crate::workspace::PersistedWorkspace =
+            serde_json::from_str(&encoded).expect("decode");
+        let mut restored = ChartWorkspace::restored(
+            decoded,
+            workspace.watchlist.clone(),
+            workspace.quote_book.clone(),
+            workspace.quote_coordinator.clone(),
+            workspace.store.clone(),
+            &ctx,
+        );
+        // Before candles arrive, the replay stays paused at the saved cursor instead of stopping.
+        assert_eq!(restored.replay.status(), ReplayStatus::Paused);
+        assert_eq!(restored.replay.cut_ms(), Some(14 * step));
+        restored.tick_replay();
+        assert_eq!(restored.replay.status(), ReplayStatus::Paused);
+        assert_eq!(restored.replay.cut_ms(), Some(14 * step));
+        assert!(restored.replay.restore_pending);
+        assert_eq!(restored.persisted().replay, saved.replay);
+
+        // Once candles arrive, the replay rebases onto them and keeps start_ms, speed, and pause.
+        restored
+            .charts
+            .iter_mut()
+            .find(|chart| chart.id == chart_id)
+            .unwrap()
+            .candles = (10..20)
+            .map(|n| candle(n * step, 100.0 + n as f64))
+            .collect();
+        restored.tick_replay();
+        let view = restored.replay_view();
+        assert_eq!(view.status, ReplayStatus::Paused);
+        assert_eq!(view.start_ms, Some(12 * step));
+        assert_eq!(view.current_ms, Some(14 * step));
+        assert_eq!(view.bar_index, Some(4));
+        assert_eq!(view.speed, Some(ReplaySpeed::Ten));
+        assert!(!view.preparing);
+        assert!(!restored.replay.restore_pending);
+
+        // Stopping clears persistence completely.
+        restored.replay_command(ReplayCommand::Stop).unwrap();
+        assert_eq!(restored.persisted().replay, None);
+    }
+
+    #[test]
+    fn corrupt_or_missing_replay_state_does_not_break_tab_restore() {
+        let (workspace, _) = rig();
+        let mut json = serde_json::to_value(workspace.persisted()).expect("value");
+        assert!(json.get("replay").is_none(), "no replay writes no key");
+        json["replay"] = serde_json::json!({"bad": true});
+        let decoded: crate::workspace::PersistedWorkspace =
+            serde_json::from_value(json).expect("corrupt replay dropped cleanly");
+        assert_eq!(decoded.replay, None);
     }
 }

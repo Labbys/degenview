@@ -42,6 +42,7 @@ use eframe::egui;
 use empty_page::EmptyPageCache;
 use layout::session::LayoutSession;
 pub use pine::setup::AddOutcome;
+pub use replay::PersistedReplay;
 use replay::ReplayState;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -206,6 +207,13 @@ pub struct PersistedWorkspace {
     /// instead of reloading the last saved layout. Device-local.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub start_blank: bool,
+    /// Open Bar Replay session, restored paused across restarts. Device-local like the tab.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "PersistedReplay::lenient"
+    )]
+    pub replay: Option<PersistedReplay>,
 }
 
 /// A row this build cannot read costs that drawing, not the tab.
@@ -505,6 +513,7 @@ impl ChartWorkspace {
             unsaved,
             shared,
             start_blank,
+            replay,
         } = saved;
 
         // The layout may have been deleted (here or on another Mac) since the tab was saved.
@@ -567,6 +576,9 @@ impl ChartWorkspace {
         workspace.restore_baseline(unsaved);
         workspace.shared = drawing::shared::SharedDrawings::with_unsaved(shared);
         workspace.follow_shared_drawings();
+        if let Some(replay) = replay {
+            workspace.restore_replay(replay);
+        }
         workspace
     }
 
@@ -1518,6 +1530,7 @@ mod tests {
             unsaved: None,
             shared: Vec::new(),
             start_blank: false,
+            replay: None,
         };
         let encoded = serde_json::to_string(&saved).expect("serialize workspace");
         let decoded: PersistedWorkspace =

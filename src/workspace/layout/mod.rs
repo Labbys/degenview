@@ -41,6 +41,7 @@ impl ChartWorkspace {
             unsaved: self.unsaved_base(),
             shared: self.shared.unsaved.clone(),
             start_blank: self.layout.start_blank,
+            replay: self.replay.persisted(),
         }
     }
 

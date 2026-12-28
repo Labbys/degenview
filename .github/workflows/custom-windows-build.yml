@@ -28,6 +28,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
+      - name: Run replay and session tests
+        run: cargo test --release --locked --lib -- workspace::replay::tests persisted_workspace_round_trips persisted_session_round_trips
+
       - name: Build Windows executable
         run: cargo build --release --locked
 
