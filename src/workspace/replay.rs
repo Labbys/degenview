@@ -3,10 +3,9 @@
 use super::ChartWorkspace;
 use super::chart::Chart;
 use crate::i18n::tr;
-use crate::model::chart::replay::ReplaySession;
 use crate::model::{
-    ClockCommand, ReplayCommand, ReplayEngine, ReplayError, ReplayInterval, ReplaySpeed,
-    ReplayStart, ReplayStatus, ReplayView,
+    ClockCommand, ReplayCommand, ReplayEngine, ReplayError, ReplayInterval, ReplaySession,
+    ReplaySpeed, ReplayStart, ReplayStatus, ReplayView,
 };
 use crate::ui::ReplayGap;
 use crate::ui::replay::bar::{self, ReplayBarAction, ReplayBarInput};

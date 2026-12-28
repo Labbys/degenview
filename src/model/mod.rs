@@ -44,8 +44,8 @@ pub use chart::moment_format::MomentFormat;
 pub use chart::persisted::PersistedChart;
 pub use chart::price_format::{PriceFormat, SmallPrices};
 pub use chart::replay::{
-    ClockCommand, ReplayCommand, ReplayEngine, ReplayError, ReplayInterval, ReplaySpeed,
-    ReplayStart, ReplayStatus, ReplayView,
+    ClockCommand, ReplayCommand, ReplayEngine, ReplayError, ReplayInterval, ReplaySession,
+    ReplaySpeed, ReplayStart, ReplayStatus, ReplayView,
 };
 pub use chart::saved_view::SavedView;
 pub use chart::sync::ChartSyncSettings;
