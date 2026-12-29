@@ -706,8 +706,11 @@ impl ChartWorkspace {
         let window = ui.max_rect();
         self.note_press(&ctx);
         self.update_market_data(&ctx);
+        let replay_paper = (self.replay.is_active() && !self.trade.venue.is_live())
+            .then(|| self.replay.ensure_paper_host(&self.store));
+        let active_paper = replay_paper.as_ref().unwrap_or(paper);
         {
-            let mut host = lock(paper);
+            let mut host = lock(active_paper);
             self.sync_paper_quotes(&mut host);
             self.configure_paper_cards(&host);
         }
@@ -760,7 +763,7 @@ impl ChartWorkspace {
         self.show_calendar_panel(ui);
         self.show_market_flow_panel(ui, &ctx);
 
-        actions.extend(self.show_trade_panels(ui, paper));
+        actions.extend(self.show_trade_panels(ui, active_paper));
 
         self.show_broker_dialogs(&ctx);
         self.sync_context_panels();
@@ -815,7 +818,7 @@ impl ChartWorkspace {
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(ui::theme::background()))
-            .show(ui, |ui| self.render_grid(ui, &mut lock(paper), window));
+            .show(ui, |ui| self.render_grid(ui, &mut lock(active_paper), window));
         if let Some(item) = self.watchlist_pane.take_new_tab_request() {
             actions.push(WorkspaceAction::OpenWatchlistInNewTab(item));
         }
@@ -860,7 +863,7 @@ impl ChartWorkspace {
         actions.extend(self.show_pine_alert_editor(&ctx));
         // Before the notices (in the context UI), so a result is drawn over the window.
         self.show_studio(&ctx);
-        actions.extend(self.show_context_ui(&ctx, &mut lock(paper)));
+        actions.extend(self.show_context_ui(&ctx, &mut lock(active_paper)));
         actions.extend(self.take_logs_actions());
         actions.append(&mut self.error_outbox);
         actions.extend(self.take_financials_requests());

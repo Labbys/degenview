@@ -11,12 +11,24 @@ use std::time::{Duration, Instant};
 
 const PAPER_QUOTE_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
 
+fn push_valid_price(prices: &mut Vec<f64>, price: f64) {
+    if price.is_finite() && price > 0.0 && prices.last().copied() != Some(price) {
+        prices.push(price);
+    }
+}
+
 impl ChartWorkspace {
     /// Hands each market chart's latest price to the paper host. Runs whether or not the Paper
     /// Trading panel is open, so a working order keeps filling while any chart for its instrument
     /// is on screen. With the panel closed only instruments the host holds an order or a position
     /// on are sent. Nothing runs while the app is quit, asleep or showing no such chart.
     pub(in crate::workspace) fn sync_paper_quotes(&mut self, host: &mut PaperHost) {
+        if self.replay.is_active() {
+            if host.is_ephemeral() {
+                self.sync_replay_paper_quotes(host);
+            }
+            return;
+        }
         let now = Instant::now();
         let wall_clock = crate::clock::now_ms();
         let shared_timeframe = self.shared_timeframe;
@@ -84,6 +96,87 @@ impl ChartWorkspace {
             snapshot_demand,
             true,
         );
+    }
+
+    /// Feeds strictly cut historical bars to the isolated replay paper host. Stepping forward
+    /// sweeps each newly revealed bar's OHLC (bullish: O→L→H→C, bearish: O→H→L→C) so resting
+    /// Limit/Stop/SL/TP orders trigger on wicks without lookahead. Jumping backward or pausing
+    /// refreshes only the current bar's close so market orders never see stale timestamps.
+    pub(in crate::workspace) fn sync_replay_paper_quotes(&mut self, host: &mut PaperHost) {
+        const MAX_SWEEP_BARS: usize = 200;
+        const KEEP_FRESH_INTERVAL: Duration = Duration::from_secs(10);
+
+        // Do not ask for live snapshots while replaying history.
+        self.quote_coordinator
+            .set_sidebar_demand(paper_quote_owner(self.id), Vec::new(), true);
+        if self.replay.is_restore_pending() {
+            return;
+        }
+
+        let now = Instant::now();
+        let shared_timeframe = self.shared_timeframe;
+        let mut updates: Vec<(u64, String, i64, Vec<f64>)> = Vec::new();
+        for chart in &self.charts {
+            if !chart.is_market() || !chart.source.has_tradable_price_of(&chart.symbol) {
+                continue;
+            }
+            let cut = self.replay.cut_for(chart, shared_timeframe);
+            let shown = crate::workspace::chart::displayed_candles(&chart.candles, cut);
+            let Some(last_bar) = shown.last() else {
+                continue;
+            };
+            let prev = self.replay.last_paper_bar(chart.id);
+            let mut prices: Vec<f64> = Vec::new();
+            match prev {
+                Some((prev_ms, last_sent)) if last_bar.open_time == prev_ms => {
+                    if last_sent.elapsed() >= KEEP_FRESH_INTERVAL {
+                        push_valid_price(&mut prices, last_bar.close);
+                    }
+                }
+                Some((prev_ms, _)) if last_bar.open_time > prev_ms => {
+                    let start = shown.partition_point(|bar| bar.open_time <= prev_ms);
+                    let newly_revealed = &shown[start..];
+                    let slice = if newly_revealed.len() > MAX_SWEEP_BARS {
+                        &newly_revealed[newly_revealed.len() - MAX_SWEEP_BARS..]
+                    } else {
+                        newly_revealed
+                    };
+                    for bar in slice {
+                        let sequence = if bar.close >= bar.open {
+                            [bar.open, bar.low, bar.high, bar.close]
+                        } else {
+                            [bar.open, bar.high, bar.low, bar.close]
+                        };
+                        for price in sequence {
+                            push_valid_price(&mut prices, price);
+                        }
+                    }
+                }
+                _ => {
+                    // First bar fed, or jumped backward/rebased: price at the current close only.
+                    push_valid_price(&mut prices, last_bar.close);
+                }
+            }
+            if !prices.is_empty() {
+                let instrument_key = Self::paper_instrument(chart).key;
+                updates.push((chart.id, instrument_key, last_bar.open_time, prices));
+            }
+        }
+
+        for (chart_id, instrument_key, bar_open_ms, prices) in updates {
+            for price in prices {
+                let timestamp = self.replay.next_quote_ts();
+                let _ = host.process_quote(PaperQuote {
+                    instrument_key: instrument_key.clone(),
+                    bid: None,
+                    ask: None,
+                    last: Some(price),
+                    timestamp,
+                    is_market_open: true,
+                });
+            }
+            self.replay.record_paper_bar(chart_id, bar_open_ms, now);
+        }
     }
 
     pub(in crate::workspace) fn configure_paper_cards(&mut self, host: &PaperHost) {

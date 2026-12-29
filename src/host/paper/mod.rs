@@ -49,6 +49,8 @@ pub struct PaperHost {
     /// Fills this Mac made since [`Self::drain_fills`] last ran: from its own quotes and the
     /// user's own actions, never from a reload of what another Mac or the background agent wrote.
     unheard_fills: usize,
+    /// True for an isolated in-memory host (Bar Replay paper trading): never reads or writes SQLite.
+    ephemeral: bool,
 }
 
 /// Whether two snapshots hold the same accounts and history, ignoring the transient quotes.
@@ -121,6 +123,7 @@ impl PaperHost {
                     revision: 0,
                     prefs,
                     unheard_fills: 0,
+                    ephemeral: false,
                 };
                 host.refresh_ownership();
                 host.retire_unbookable();
@@ -135,11 +138,57 @@ impl PaperHost {
                 revision: 0,
                 prefs,
                 unheard_fills: 0,
+                ephemeral: false,
             },
         }
     }
 
+    /// An isolated in-memory host for Bar Replay paper trading. Never reads from or writes to the
+    /// live SQLite paper-trading tables.
+    pub fn in_memory_replay(store: SharedStore, saved: Option<PaperTradingSnapshot>) -> Self {
+        let mut snapshot = saved
+            .filter(|snapshot| check_integrity(snapshot).is_ok())
+            .unwrap_or_default();
+        snapshot.quotes.clear();
+        let mut host = Self {
+            store,
+            engine: PaperTradingEngine::new(snapshot),
+            load_error: None,
+            last_error: None,
+            elsewhere: HashMap::new(),
+            revision: 0,
+            prefs: PaperPrefs::default(),
+            unheard_fills: 0,
+            ephemeral: true,
+        };
+        if host.snapshot().accounts.is_empty() {
+            let _ = host.create_account(
+                "Replay Paper",
+                PaperCurrency::Usd,
+                100_000.0,
+                PaperAccountSettings::default(),
+            );
+        }
+        host
+    }
+
+    /// True when this host lives only in memory (e.g. Bar Replay paper trading).
+    pub fn is_ephemeral(&self) -> bool {
+        self.ephemeral
+    }
+
+    /// A copy of the ledger without transient quotes, suitable for storing in `PersistedReplay`.
+    pub fn persisted_snapshot(&self) -> PaperTradingSnapshot {
+        let mut snapshot = self.engine.snapshot().clone();
+        snapshot.quotes.clear();
+        snapshot
+    }
+
     fn refresh_ownership(&mut self) {
+        if self.ephemeral {
+            self.elsewhere.clear();
+            return;
+        }
         self.elsewhere = self
             .store
             .lock()
@@ -152,7 +201,7 @@ impl PaperHost {
     /// that vanished is not selected any more. A snapshot that cannot be read leaves the one in
     /// memory alone.
     pub fn reload(&mut self) {
-        if self.load_error.is_some() {
+        if self.ephemeral || self.load_error.is_some() {
             return;
         }
         let loaded = self
@@ -434,18 +483,20 @@ impl PaperHost {
         // (80 ms at 5,000 fills): quotes are cleared on load anyway, so only a changed ledger is
         // saved.
         if !same_ledger(candidate.snapshot(), self.engine.snapshot()) {
-            let saved = self
-                .store
-                .lock()
-                .map_err(|_| PaperHostError::StoreUnavailable)
-                .and_then(|store| {
-                    store
-                        .save_paper_trading(candidate.snapshot())
-                        .map_err(|error| PaperHostError::Persistence(error.to_string()))
-                });
-            if let Err(error) = saved {
-                self.last_error = Some(error.clone());
-                return Err(error);
+            if !self.ephemeral {
+                let saved = self
+                    .store
+                    .lock()
+                    .map_err(|_| PaperHostError::StoreUnavailable)
+                    .and_then(|store| {
+                        store
+                            .save_paper_trading(candidate.snapshot())
+                            .map_err(|error| PaperHostError::Persistence(error.to_string()))
+                    });
+                if let Err(error) = saved {
+                    self.last_error = Some(error.clone());
+                    return Err(error);
+                }
             }
             self.revision = self.revision.wrapping_add(1);
             self.unheard_fills += new_fills(self.engine.snapshot(), candidate.snapshot());
@@ -576,40 +627,46 @@ impl PaperHost {
         // Mac that did not see it. A refusal that changed nothing (an unknown order, an invalid
         // ticket) leaves the owner alone.
         let changed = candidate.snapshot() != self.engine.snapshot();
-        let claim = account
-            .filter(|id| self.elsewhere.contains_key(id))
-            .filter(|_| result.is_ok() || changed);
-        let saved = self
-            .store
-            .lock()
-            .map_err(|_| PaperHostError::StoreUnavailable)
-            .and_then(|store| {
-                let persistence =
-                    |error: rusqlite::Error| PaperHostError::Persistence(error.to_string());
-                let previous = match claim {
-                    Some(id) => {
-                        let key = id.to_string();
-                        let before = store.paper_owner(&key).map_err(persistence)?;
-                        store.set_paper_owner(&key, None).map_err(persistence)?;
-                        Some((key, before))
-                    }
-                    None => None,
-                };
-                store
-                    .save_paper_trading(candidate.snapshot())
-                    .map_err(|error| {
-                        if let Some((key, Some(owner))) = &previous {
-                            let _ = store.set_paper_owner(key, Some(owner));
+        let claim = if self.ephemeral {
+            None
+        } else {
+            account
+                .filter(|id| self.elsewhere.contains_key(id))
+                .filter(|_| result.is_ok() || changed)
+        };
+        if !self.ephemeral {
+            let saved = self
+                .store
+                .lock()
+                .map_err(|_| PaperHostError::StoreUnavailable)
+                .and_then(|store| {
+                    let persistence =
+                        |error: rusqlite::Error| PaperHostError::Persistence(error.to_string());
+                    let previous = match claim {
+                        Some(id) => {
+                            let key = id.to_string();
+                            let before = store.paper_owner(&key).map_err(persistence)?;
+                            store.set_paper_owner(&key, None).map_err(persistence)?;
+                            Some((key, before))
                         }
-                        persistence(error)
-                    })
-            });
-        if let Err(error) = saved {
-            self.last_error = Some(error.clone());
-            return Err(error);
-        }
-        if let Some(id) = claim {
-            self.elsewhere.remove(&id);
+                        None => None,
+                    };
+                    store
+                        .save_paper_trading(candidate.snapshot())
+                        .map_err(|error| {
+                            if let Some((key, Some(owner))) = &previous {
+                                let _ = store.set_paper_owner(key, Some(owner));
+                            }
+                            persistence(error)
+                        })
+                });
+            if let Err(error) = saved {
+                self.last_error = Some(error.clone());
+                return Err(error);
+            }
+            if let Some(id) = claim {
+                self.elsewhere.remove(&id);
+            }
         }
 
         self.unheard_fills += new_fills(self.engine.snapshot(), candidate.snapshot());

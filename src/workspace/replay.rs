@@ -2,18 +2,24 @@
 
 use super::ChartWorkspace;
 use super::chart::Chart;
+use crate::host::paper::PaperHost;
 use crate::i18n::tr;
+use crate::model::paper::PaperTradingSnapshot;
 use crate::model::{
     ClockCommand, ReplayCommand, ReplayEngine, ReplayError, ReplayInterval, ReplaySession,
     ReplaySpeed, ReplayStart, ReplayStatus, ReplayView,
 };
+use crate::store::SharedStore;
 use crate::ui::ReplayGap;
 use crate::ui::replay::bar::{self, ReplayBarAction, ReplayBarInput};
 use crate::ui::replay::date_sheet::{self, ReplayDateSheetState};
 use degenview_market_core::Timeframe;
+use degenview_market_core::lock::lock;
 use degenview_market_core::market::bucket::Grid;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A tab's open Bar Replay session saved with the local session so restarting the app returns to
@@ -37,6 +43,9 @@ pub struct PersistedReplay {
     /// The timeframe the replay was stepping through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeframe: Option<Timeframe>,
+    /// Isolated simulated paper-trading ledger for this Bar Replay session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paper: Option<PaperTradingSnapshot>,
 }
 
 impl PersistedReplay {
@@ -83,6 +92,12 @@ pub(super) struct ReplayState {
     /// The chart whose bars the replay steps through.
     source: Option<ReplaySource>,
     date_sheet: ReplayDateSheetState,
+    /// Isolated in-memory paper-trading host used only while replay is active.
+    paper_host: Option<Arc<Mutex<PaperHost>>>,
+    /// Last replay bar open_time (and wall-clock send instant) fed to `paper_host`, per chart id.
+    last_paper_bars: HashMap<u64, (i64, Instant)>,
+    /// Monotonic quote timestamp counter so replay ticks never look outdated or stale.
+    quote_ts_seq: i64,
 }
 
 impl Default for ReplayState {
@@ -95,6 +110,9 @@ impl Default for ReplayState {
             restore_end_ms: None,
             source: None,
             date_sheet: ReplayDateSheetState::default(),
+            paper_host: None,
+            last_paper_bars: HashMap::new(),
+            quote_ts_seq: 0,
         }
     }
 }
@@ -147,16 +165,51 @@ impl ReplayState {
         self.rebase = false;
         self.restore_pending = false;
         self.restore_end_ms = None;
+        self.last_paper_bars.clear();
         self.engine.start(ms, symbol, timeline);
     }
 
-    /// Stops the replay and clears any pending rebase or restore state.
+    /// Stops the replay and clears any pending rebase, restore or isolated paper state.
     pub(super) fn stop(&mut self) {
         self.engine.stop();
         self.rebase = false;
         self.restore_pending = false;
         self.restore_end_ms = None;
         self.source = None;
+        self.paper_host = None;
+        self.last_paper_bars.clear();
+        self.quote_ts_seq = 0;
+    }
+
+    /// Returns (lazily creating) the isolated in-memory paper host for this tab's replay session.
+    pub(super) fn ensure_paper_host(&mut self, store: &SharedStore) -> Arc<Mutex<PaperHost>> {
+        if let Some(host) = &self.paper_host {
+            return Arc::clone(host);
+        }
+        let host = Arc::new(Mutex::new(PaperHost::in_memory_replay(
+            Arc::clone(store),
+            None,
+        )));
+        self.paper_host = Some(Arc::clone(&host));
+        host
+    }
+
+    pub(super) fn is_restore_pending(&self) -> bool {
+        self.restore_pending
+    }
+
+    pub(super) fn last_paper_bar(&self, chart_id: u64) -> Option<(i64, Instant)> {
+        self.last_paper_bars.get(&chart_id).copied()
+    }
+
+    pub(super) fn record_paper_bar(&mut self, chart_id: u64, bar_open_ms: i64, sent_at: Instant) {
+        self.last_paper_bars.insert(chart_id, (bar_open_ms, sent_at));
+    }
+
+    pub(super) fn next_quote_ts(&mut self) -> i64 {
+        let ts = crate::clock::now_ms().max(self.quote_ts_seq + 1);
+        self.quote_ts_seq = ts;
+        ts
     }
 
     /// Serializes an active replay session so restarting restores it paused on the same bar.
@@ -175,12 +228,22 @@ impl ReplayState {
             completed: self.engine.status == ReplayStatus::Completed,
             end_ms: self.end_ms().or(self.restore_end_ms),
             timeframe: self.source.map(|source| source.timeframe),
+            paper: self
+                .paper_host
+                .as_ref()
+                .map(|host| lock(host).persisted_snapshot()),
         })
     }
 
     /// Restores a saved replay session as paused (or completed) and waits for bars to load before
     /// rebasing onto the timeline.
-    pub(super) fn restore(&mut self, saved: PersistedReplay, charts: &[Chart], shared: Timeframe) {
+    pub(super) fn restore(
+        &mut self,
+        saved: PersistedReplay,
+        charts: &[Chart],
+        shared: Timeframe,
+        store: &SharedStore,
+    ) {
         if !charts.iter().any(Chart::is_market) {
             return;
         }
@@ -208,6 +271,14 @@ impl ReplayState {
             interval: saved.interval,
             speed: saved.speed,
         });
+        self.paper_host = saved.paper.map(|snapshot| {
+            Arc::new(Mutex::new(PaperHost::in_memory_replay(
+                Arc::clone(store),
+                Some(snapshot),
+            )))
+        });
+        self.last_paper_bars.clear();
+        self.quote_ts_seq = 0;
         self.rebase = true;
         self.restore_pending = true;
         self.restore_end_ms = saved.end_ms;
@@ -329,7 +400,7 @@ impl ChartWorkspace {
 
     pub(super) fn restore_replay(&mut self, saved: PersistedReplay) {
         self.replay
-            .restore(saved, &self.charts, self.shared_timeframe);
+            .restore(saved, &self.charts, self.shared_timeframe, &self.store);
         for index in 0..self.charts.len() {
             self.apply_replay_cut(index);
         }
@@ -870,5 +941,121 @@ mod tests {
         let decoded: crate::workspace::PersistedWorkspace =
             serde_json::from_value(json).expect("corrupt replay dropped cleanly");
         assert_eq!(decoded.replay, None);
+    }
+
+    #[test]
+    fn replay_paper_trading_is_isolated_fills_on_wicks_and_persists() {
+        use crate::model::paper::{
+            PaperOrderRequest, PaperOrderSide, PaperOrderType, PaperTimeInForce,
+        };
+
+        let ctx = egui::Context::default();
+        let step = 3_600_000_i64;
+        let (mut workspace, chart_id) = rig();
+        let mut bars: Vec<_> = (10..20)
+            .map(|n| candle(n * step, 100.0 + (n - 10) as f64))
+            .collect();
+        // Bar 15 dips to 103, wicks up to 108 (hitting TP 107), and closes at 105.
+        bars[5].open = 104.0;
+        bars[5].low = 103.0;
+        bars[5].high = 108.0;
+        bars[5].close = 105.0;
+        let chart = workspace
+            .charts
+            .iter_mut()
+            .find(|chart| chart.id == chart_id)
+            .unwrap();
+        chart.candles = bars.clone();
+        chart.loading = false;
+
+        workspace
+            .replay_command(ReplayCommand::Start {
+                chart_id: Some(chart_id),
+                at: ReplayStart::At(14 * step),
+            })
+            .unwrap();
+
+        // A live paper host must not be modified or fed during replay.
+        let mut live_paper = PaperHost::load(workspace.store.clone());
+        workspace.sync_paper_quotes(&mut live_paper);
+        assert!(live_paper.snapshot().accounts.is_empty());
+        assert!(live_paper.snapshot().orders.is_empty());
+
+        // The isolated replay host starts with a fresh "Replay Paper" account.
+        let replay_paper = workspace.replay.ensure_paper_host(&workspace.store);
+        {
+            let mut host = lock(&replay_paper);
+            workspace.sync_paper_quotes(&mut host);
+            let account_id = host.snapshot().selected_account_id.expect("replay account");
+            assert_eq!(host.snapshot().accounts[0].name, "Replay Paper");
+            let instrument = ChartWorkspace::paper_instrument(
+                workspace
+                    .charts
+                    .iter()
+                    .find(|chart| chart.id == chart_id)
+                    .unwrap(),
+            );
+            host.submit(PaperOrderRequest {
+                account_id,
+                instrument,
+                side: PaperOrderSide::Buy,
+                kind: PaperOrderType::Market,
+                quantity: 1.0,
+                limit_price: None,
+                stop_price: None,
+                time_in_force: PaperTimeInForce::GoodTilCanceled,
+                take_profit: Some(107.0),
+                stop_loss: Some(100.0),
+            })
+            .expect("market buy with TP/SL accepted");
+            // Filled strictly at bar 14's close (104.0), with no lookahead to bar 15.
+            assert_eq!(host.snapshot().positions.len(), 1);
+            assert_eq!(host.snapshot().fills[0].price, 104.0);
+            assert!(host.snapshot().closed_trades.is_empty());
+        }
+
+        // Stepping into bar 15 sweeps O->L->H->C and hits TP 107.0 on the wick.
+        workspace
+            .replay_command(ReplayCommand::StepForward(1))
+            .unwrap();
+        {
+            let mut host = lock(&replay_paper);
+            workspace.sync_paper_quotes(&mut host);
+            assert!(host.snapshot().positions.is_empty(), "TP closed position");
+            assert_eq!(host.snapshot().closed_trades.len(), 1);
+            // Engine applies better_price (executable.max(limit)) on the wick high (108.0).
+            assert_eq!(host.snapshot().closed_trades[0].exit_price, 108.0);
+            assert_eq!(host.snapshot().closed_trades[0].gross_pnl, 4.0);
+        }
+
+        // Replay paper history persists inside PersistedWorkspace while live SQLite stays empty.
+        let saved = workspace.persisted();
+        assert!(saved.replay.as_ref().and_then(|r| r.paper.as_ref()).is_some());
+        let encoded = serde_json::to_string(&saved).expect("encode");
+        let decoded: crate::workspace::PersistedWorkspace =
+            serde_json::from_str(&encoded).expect("decode");
+        let mut restored = ChartWorkspace::restored(
+            decoded,
+            workspace.watchlist.clone(),
+            workspace.quote_book.clone(),
+            workspace.quote_coordinator.clone(),
+            workspace.store.clone(),
+            &ctx,
+        );
+        let restored_paper = restored.replay.ensure_paper_host(&restored.store);
+        assert_eq!(lock(&restored_paper).snapshot().closed_trades.len(), 1);
+        assert_eq!(
+            lock(&restored_paper).snapshot().closed_trades[0].gross_pnl,
+            4.0
+        );
+
+        let live_check = PaperHost::load(workspace.store.clone());
+        assert!(live_check.snapshot().accounts.is_empty());
+        assert!(live_check.snapshot().closed_trades.is_empty());
+
+        // Stopping replay clears the isolated paper host and persistence.
+        restored.replay_command(ReplayCommand::Stop).unwrap();
+        assert!(restored.replay.paper_host.is_none());
+        assert_eq!(restored.persisted().replay, None);
     }
 }

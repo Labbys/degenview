@@ -4,12 +4,17 @@
 use degenview_brokers::{Decimal, MarketRef, Side};
 use eframe::egui;
 
+use std::sync::Arc;
+
 use crate::host::trading::TradingHub;
 use crate::model::broker::venue::TradingVenue;
+use crate::trading::backend::TradingBackend;
 use crate::trading::model::{OrderClass, VenueInfo};
+use crate::trading::paper::backend::PaperBackend;
 use crate::ui::trade::order_sheet::{self, MarketFace, SheetAction, SheetInput};
 use crate::ui::trade::panel_header::{PanelEvent, VenueBar};
 use crate::ui::trade::venue_pill::PillAction;
+use crate::workspace::chart::displayed_candles;
 use crate::workspace::{ChartWorkspace, WorkspaceAction};
 
 impl ChartWorkspace {
@@ -54,7 +59,12 @@ impl ChartWorkspace {
             .cloned()
             .collect();
         let venue = self.resolved_venue(&hub);
-        let backend = venue.and_then(|venue| hub.backend(venue));
+        let replay_paper_backend: Option<Arc<dyn TradingBackend>> =
+            (self.replay.is_active() && venue == Some(TradingVenue::Paper)).then(|| {
+                let host = self.replay.ensure_paper_host(&self.store);
+                Arc::new(PaperBackend::new(host)) as Arc<dyn TradingBackend>
+            });
+        let backend = replay_paper_backend.or_else(|| venue.and_then(|venue| hub.backend(venue)));
         let current = venue
             .and_then(|venue| all.iter().find(|info| info.venue == venue))
             .zip(backend.as_deref());
@@ -63,14 +73,28 @@ impl ChartWorkspace {
             source: chart.source.watchlist_slug().to_lowercase(),
             symbol: chart.symbol.clone(),
         });
-        let face = chart.map(|chart| MarketFace {
-            source: chart.source,
-            last: chart.market_close(),
-            change: chart.chart.visible_move(&chart.candles),
+        let face = chart.map(|chart| {
+            let cut = self.replay.cut_for(chart, self.shared_timeframe);
+            let shown = displayed_candles(&chart.candles, cut);
+            let last = if self.replay.is_active() {
+                shown.last().map(|candle| candle.close)
+            } else {
+                chart.market_close()
+            };
+            MarketFace {
+                source: chart.source,
+                last,
+                change: chart.chart.visible_move(shown),
+            }
         });
         let confirm_resting = venue
             .and_then(|venue| hub.prefs(venue))
             .is_some_and(|prefs| prefs.confirm_resting_orders);
+        let replay_blocked = if venue == Some(TradingVenue::Paper) && self.replay.is_active() {
+            self.replay.is_selecting_start()
+        } else {
+            self.replay_blocks_trading()
+        };
         let input = SheetInput {
             enabled: &enabled,
             all: &all,
@@ -78,7 +102,7 @@ impl ChartWorkspace {
             market,
             face,
             confirm_resting,
-            replay: self.replay_blocks_trading(),
+            replay: replay_blocked,
         };
         for action in order_sheet::show(ui, &mut self.trade.sheet, &input) {
             self.apply_sheet_action(&hub, &all, action, &mut actions);
