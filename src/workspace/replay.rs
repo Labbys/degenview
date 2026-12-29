@@ -837,14 +837,15 @@ mod tests {
         assert_eq!(restored.persisted().replay, saved.replay);
 
         // Once candles arrive, the replay rebases onto them and keeps start_ms, speed, and pause.
-        restored
+        let chart = restored
             .charts
             .iter_mut()
             .find(|chart| chart.id == chart_id)
-            .unwrap()
-            .candles = (10..20)
+            .unwrap();
+        chart.candles = (10..20)
             .map(|n| candle(n * step, 100.0 + n as f64))
             .collect();
+        chart.loading = false;
         restored.tick_replay();
         let view = restored.replay_view();
         assert_eq!(view.status, ReplayStatus::Paused);

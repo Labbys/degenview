@@ -14,6 +14,25 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  test-replay-session:
+    name: Run targeted tests (debug)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: "custom-win-test"
+
+      - name: Run replay and session tests
+        run: cargo test --locked --lib -- workspace::replay::tests persisted_workspace_round_trips persisted_session_round_trips
+
   build-windows-x64:
     name: Build DegenView Windows x64 (unsigned)
     runs-on: windows-latest
@@ -27,9 +46,8 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-
-      - name: Run replay and session tests
-        run: cargo test --release --locked --lib -- workspace::replay::tests persisted_workspace_round_trips persisted_session_round_trips
+        with:
+          shared-key: "custom-win-release"
 
       - name: Build Windows executable
         run: cargo build --release --locked
