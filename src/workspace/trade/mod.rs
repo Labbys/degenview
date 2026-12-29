@@ -46,6 +46,10 @@ impl TradeSide {
         self.panel_visible
     }
 
+    pub(in crate::workspace) fn is_live(&self) -> bool {
+        self.venue.is_live()
+    }
+
     #[cfg(test)]
     pub(in crate::workspace) fn is_sheet_open(&self) -> bool {
         self.sheet_visible

@@ -706,7 +706,7 @@ impl ChartWorkspace {
         let window = ui.max_rect();
         self.note_press(&ctx);
         self.update_market_data(&ctx);
-        let replay_paper = (self.replay.is_active() && !self.trade.venue.is_live())
+        let replay_paper = (self.replay.is_active() && !self.trade.is_live())
             .then(|| self.replay.ensure_paper_host(&self.store));
         let active_paper = replay_paper.as_ref().unwrap_or(paper);
         {
